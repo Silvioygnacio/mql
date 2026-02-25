@@ -1,0 +1,179 @@
+//@version=5
+indicator("Screener de Patrones Chartistas (Multi Activo / Multi TF)", overlay=false, max_labels_count=500, dynamic_requests=true)
+
+// === Parámetros ===
+leftRightPivot = input.int(3, "Sensibilidad pivote (izq/der)", minval=2, maxval=10)
+doubleTolerancePct = input.float(0.6, "Tolerancia doble techo/suelo (%)", minval=0.1, maxval=3.0, step=0.1)
+minSwingPct = input.float(1.0, "Swing mínimo entre picos/valles (%)", minval=0.2, maxval=10.0, step=0.1)
+trendEmaLen = input.int(200, "EMA de tendencia", minval=50, maxval=400)
+structureLen = input.int(40, "Ventana de estructura", minval=20, maxval=120)
+
+showOnlyMatches = input.bool(false, "Mostrar solo filas con patrón detectado")
+
+// === Universo solicitado ===
+var string[] symbols = array.from(
+     "EURUSD", "GBPUSD", "USDJPY", "USDCHF", "AUDUSD", "NZDUSD", "USDCAD",
+     "US30.cash", "US500.cash", "NAS100.cash", "GER40.cash", "UK100.cash", "JPN225.cash", "AUS200.cash")
+var string[] tfs = array.from("60", "240", "D")
+
+// === Máscara de bits para patrones ===
+var int P_DOUBLE_TOP              = 1
+var int P_DOUBLE_BOTTOM           = 1 << 1
+var int P_HEAD_SHOULDERS          = 1 << 2
+var int P_RISING_WEDGE            = 1 << 3
+var int P_FALLING_WEDGE           = 1 << 4
+var int P_CONT_FALLING_WEDGE_BULL = 1 << 5
+var int P_CONT_RISING_WEDGE_BEAR  = 1 << 6
+var int P_BULL_RECT               = 1 << 7
+var int P_BEAR_RECT               = 1 << 8
+var int P_BULL_PENNANT            = 1 << 9
+var int P_BEAR_PENNANT            = 1 << 10
+var int P_ASC_TRIANGLE            = 1 << 11
+var int P_DESC_TRIANGLE           = 1 << 12
+var int P_SYM_TRIANGLE            = 1 << 13
+
+f_addPattern(int mask, bool cond, int bit) =>
+    cond ? (mask | bit) : mask
+
+f_detectMask() =>
+    int mask = 0
+
+    float ph = ta.pivothigh(high, leftRightPivot, leftRightPivot)
+    float pl = ta.pivotlow(low, leftRightPivot, leftRightPivot)
+
+    float h1 = ta.valuewhen(not na(ph), ph, 0)
+    float h2 = ta.valuewhen(not na(ph), ph, 1)
+    float h3 = ta.valuewhen(not na(ph), ph, 2)
+    float l1 = ta.valuewhen(not na(pl), pl, 0)
+    float l2 = ta.valuewhen(not na(pl), pl, 1)
+    float l3 = ta.valuewhen(not na(pl), pl, 2)
+
+    float tol = doubleTolerancePct / 100.0
+    float swing = minSwingPct / 100.0
+
+    bool hasHighs = not na(h1) and not na(h2)
+    bool hasLows = not na(l1) and not na(l2)
+
+    bool doubleTop = hasHighs and math.abs(h1 - h2) / math.max(h2, syminfo.mintick) <= tol and hasLows and (math.min(h1, h2) - l1) / math.max(l1, syminfo.mintick) >= swing
+    bool doubleBottom = hasLows and math.abs(l1 - l2) / math.max(l2, syminfo.mintick) <= tol and hasHighs and (h1 - math.max(l1, l2)) / math.max(math.max(l1, l2), syminfo.mintick) >= swing
+
+    bool hs = not na(h1) and not na(h2) and not na(h3) and not na(l1) and not na(l2) and h2 > h1 and h2 > h3 and math.abs(h1 - h3) / math.max(h2, syminfo.mintick) <= tol * 2 and close < math.min(l1, l2)
+
+    float upLineNow = ta.linreg(high, structureLen, 0)
+    float upLinePrev = ta.linreg(high, structureLen, 1)
+    float lowLineNow = ta.linreg(low, structureLen, 0)
+    float lowLinePrev = ta.linreg(low, structureLen, 1)
+
+    float slopeHigh = upLineNow - upLinePrev
+    float slopeLow = lowLineNow - lowLinePrev
+
+    int half = math.max(2, structureLen / 2)
+    float widthNow = ta.highest(high, structureLen) - ta.lowest(low, structureLen)
+    float widthPast = ta.highest(high, structureLen)[half] - ta.lowest(low, structureLen)[half]
+    bool converging = not na(widthPast) and widthPast > 0 and widthNow < widthPast
+
+    bool risingWedge = slopeHigh > 0 and slopeLow > 0 and slopeLow > slopeHigh and converging
+    bool fallingWedge = slopeHigh < 0 and slopeLow < 0 and slopeLow > slopeHigh and converging
+
+    float ema = ta.ema(close, trendEmaLen)
+    bool upTrend = close > ema
+    bool downTrend = close < ema
+
+    bool contBullFallingWedge = fallingWedge and upTrend
+    bool contBearRisingWedge = risingWedge and downTrend
+
+    int rectLen = math.max(20, structureLen)
+    float rectTop = ta.highest(high, rectLen)
+    float rectBot = ta.lowest(low, rectLen)
+    float rectHeight = rectTop - rectBot
+    float rectHeightPct = rectHeight / math.max(close, syminfo.mintick)
+    bool rectangleBase = rectHeightPct < 0.035
+    bool bullRect = rectangleBase and close > rectTop[1] and upTrend
+    bool bearRect = rectangleBase and close < rectBot[1] and downTrend
+
+    int poleLen = 20
+    int pennantLen = 12
+    float bullPole = close[pennantLen] / math.max(close[pennantLen + poleLen], syminfo.mintick) - 1
+    float bearPole = close[pennantLen + poleLen] / math.max(close[pennantLen], syminfo.mintick) - 1
+    float pennantRange = ta.highest(high, pennantLen) - ta.lowest(low, pennantLen)
+    float atr = ta.atr(14)
+    bool tightPennant = pennantRange < atr * 2.4
+    bool bullPennant = bullPole > 0.02 and tightPennant and close > ta.highest(high, pennantLen)[1]
+    bool bearPennant = bearPole > 0.02 and tightPennant and close < ta.lowest(low, pennantLen)[1]
+
+    float flatThresh = atr * 0.03
+    bool ascTriangle = math.abs(slopeHigh) <= flatThresh and slopeLow > 0 and converging
+    bool descTriangle = math.abs(slopeLow) <= flatThresh and slopeHigh < 0 and converging
+    bool symTriangle = slopeHigh < 0 and slopeLow > 0 and converging
+
+    mask := f_addPattern(mask, doubleTop, P_DOUBLE_TOP)
+    mask := f_addPattern(mask, doubleBottom, P_DOUBLE_BOTTOM)
+    mask := f_addPattern(mask, hs, P_HEAD_SHOULDERS)
+    mask := f_addPattern(mask, risingWedge, P_RISING_WEDGE)
+    mask := f_addPattern(mask, fallingWedge, P_FALLING_WEDGE)
+    mask := f_addPattern(mask, contBullFallingWedge, P_CONT_FALLING_WEDGE_BULL)
+    mask := f_addPattern(mask, contBearRisingWedge, P_CONT_RISING_WEDGE_BEAR)
+    mask := f_addPattern(mask, bullRect, P_BULL_RECT)
+    mask := f_addPattern(mask, bearRect, P_BEAR_RECT)
+    mask := f_addPattern(mask, bullPennant, P_BULL_PENNANT)
+    mask := f_addPattern(mask, bearPennant, P_BEAR_PENNANT)
+    mask := f_addPattern(mask, ascTriangle, P_ASC_TRIANGLE)
+    mask := f_addPattern(mask, descTriangle, P_DESC_TRIANGLE)
+    mask := f_addPattern(mask, symTriangle, P_SYM_TRIANGLE)
+
+    mask
+
+f_has(int mask, int bit) =>
+    (mask & bit) != 0
+
+f_maskToText(int mask) =>
+    string out = ""
+    out += f_has(mask, P_DOUBLE_TOP) ? "Doble techo | " : ""
+    out += f_has(mask, P_DOUBLE_BOTTOM) ? "Doble suelo | " : ""
+    out += f_has(mask, P_HEAD_SHOULDERS) ? "HCH | " : ""
+    out += f_has(mask, P_RISING_WEDGE) ? "Cuña alcista | " : ""
+    out += f_has(mask, P_FALLING_WEDGE) ? "Cuña bajista | " : ""
+    out += f_has(mask, P_CONT_FALLING_WEDGE_BULL) ? "Continuación alcista (cuña bajista) | " : ""
+    out += f_has(mask, P_CONT_RISING_WEDGE_BEAR) ? "Continuación bajista (cuña alcista) | " : ""
+    out += f_has(mask, P_BULL_RECT) ? "Rectángulo alcista | " : ""
+    out += f_has(mask, P_BEAR_RECT) ? "Rectángulo bajista | " : ""
+    out += f_has(mask, P_BULL_PENNANT) ? "Banderín alcista | " : ""
+    out += f_has(mask, P_BEAR_PENNANT) ? "Banderín bajista | " : ""
+    out += f_has(mask, P_ASC_TRIANGLE) ? "Triángulo ascendente | " : ""
+    out += f_has(mask, P_DESC_TRIANGLE) ? "Triángulo descendente | " : ""
+    out += f_has(mask, P_SYM_TRIANGLE) ? "Triángulo simétrico | " : ""
+    out == "" ? "Sin patrón" : str.substring(out, 0, str.length(out) - 3)
+
+f_urlEncodeSymbol(string sym) =>
+    str.replace_all(sym, ":", "%3A")
+
+f_intervalToChart(string tf) =>
+    tf == "60" ? "60" : tf == "240" ? "240" : "1D"
+
+var table tb = table.new(position.top_right, 4, array.size(symbols) * array.size(tfs) + 1, bgcolor=color.new(color.black, 0), border_width=1)
+
+if barstate.islast
+    table.cell(tb, 0, 0, "Activo", text_color=color.white, bgcolor=color.rgb(33, 37, 41))
+    table.cell(tb, 1, 0, "Periodo", text_color=color.white, bgcolor=color.rgb(33, 37, 41))
+    table.cell(tb, 2, 0, "Patrones detectados", text_color=color.white, bgcolor=color.rgb(33, 37, 41))
+    table.cell(tb, 3, 0, "Enlace gráfico", text_color=color.white, bgcolor=color.rgb(33, 37, 41))
+
+    int row = 1
+    for i = 0 to array.size(symbols) - 1
+        string sym = array.get(symbols, i)
+        for j = 0 to array.size(tfs) - 1
+            string tf = array.get(tfs, j)
+            int mask = request.security(sym, tf, f_detectMask(), ignore_invalid_symbol=true)
+            bool noData = na(mask)
+            string patterns = noData ? "Sin datos (revisa ticker en tu broker)" : f_maskToText(mask)
+            bool hasPattern = not noData and mask != 0
+            if (not showOnlyMatches) or hasPattern
+                string url = "https://www.tradingview.com/chart/?symbol=" + f_urlEncodeSymbol(sym) + "&interval=" + f_intervalToChart(tf)
+                color rowBg = hasPattern ? color.new(color.green, 86) : color.new(color.gray, 92)
+                table.cell(tb, 0, row, sym, bgcolor=rowBg)
+                table.cell(tb, 1, row, tf == "D" ? "Diario" : tf == "240" ? "4H" : "1H", bgcolor=rowBg)
+                table.cell(tb, 2, row, patterns, text_color=hasPattern ? color.lime : color.silver, bgcolor=rowBg)
+                table.cell(tb, 3, row, url, text_color=color.rgb(98, 200, 255), bgcolor=rowBg)
+                row += 1
+
+// La columna "Enlace gráfico" entrega la URL para abrir directamente cada símbolo/periodo en una nueva ventana de gráfico.
